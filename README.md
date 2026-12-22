@@ -4,7 +4,7 @@ This project contains scripts to automate file backups from a local NAS to a loc
 
 ## Scripts Overview
 
-* `rsync_backup_local.sh`: Performs an incremental backup from the configured source to a local destination. Deleted or modified files are moved to a dated "deleted" directory rather than being permanently removed immediately.
+* `rsync_backup_local.sh`: Updates the local mirror of the NAS and saves previous versions of deleted or replaced files in a separate directory for each run.
 * `rsync_backup_offsite.sh`: Mirrors the primary backup drive (HDD 01) to a secondary drive (HDD 02) for offsite storage. Unmounts the drive automatically upon completion.
 * `notify_zulip.sh`: A helper script used by the backup scripts to send success or failure notifications to a Zulip stream.
 
@@ -32,12 +32,12 @@ The scripts rely on a `.env` file for configuration. Create this file in the sam
 
     ```dotenv
     # --- Source Configuration ---
-    # The base path of your source files (e.g., your NAS mount)
+    # Keep the trailing slash so partial backups resolve the correct source path.
     SOURCE_PATH="/mnt/nas/"
 
     # Space-separated list of subdirectories inside SOURCE_PATH that MUST be mounted.
-    # The script will abort if any of these are missing.
-    REQUIRED_MOUNTS_LIST="folder1 folder2 folder3"
+    # Include every mounted share used by the full and partial jobs.
+    REQUIRED_MOUNTS_LIST="disco_iu_new folder2 folder3"
 
     # --- Local Backup Configuration (Rsync) ---
     # A mount point to check before running rsync (extra safety to prevent writing to root partition)
@@ -72,10 +72,29 @@ Run the following command in the script directory to ensure they can be executed
 chmod +x *.sh
 ```
 
-## Configuration Details
+## Mount checks
 
-* **REQUIRED_MOUNTS_LIST**: This is a critical safety feature. If you are backing up a mounted network drive that has sub-shares, listing them here ensures `rsync` doesn't see an empty directory and delete all your backups thinking the source files were removed.
-* **Safe Deletion**: The script uses a `--backup-dir` strategy. If a file is deleted from the source, it is **not** immediately deleted from the destination. Instead, it is moved to a subdirectory inside `RSYNC_DELETED_BASE_DIR` (preserving the original folder structure).
+A full run checks every share in `REQUIRED_MOUNTS_LIST`. A partial run checks only the listed share matching the requested folder or its parent. For example, the check for `disco_iu_new` targets `/mnt/nas/disco_iu_new`. The base directory `/mnt/nas` can be a local directory.
+
+List every mounted share that a job uses. An unlisted share gets no mount check. Both modes also check `LOCAL_MOUNT_POINT` when configured. If a checked mount is missing, the script stops before running `rsync`.
+
+## Finding previous versions
+
+The current mirror lives in `RSYNC_DEST`. When `rsync` deletes or replaces a file in the mirror, it saves the previous copy under `RSYNC_DELETED_BASE_DIR/YYYY-MM-DD_HH-MM-SS/`. Full and partial runs preserve the same path relative to the NAS root.
+
+For example, the following paths show the current file and two previous versions from separate runs.
+
+```text
+backup/disco_iu_new/docs/report.pdf
+deleted/2026-12-22_00-00-02/disco_iu_new/docs/report.pdf
+deleted/2026-12-22_13-00-01/disco_iu_new/docs/report.pdf
+```
+
+Each dated directory contains only files removed or replaced during that run. It can be empty. To recover a version, locate the run that removed or replaced the file and copy it to a separate location for review. The log records the archive path under `Lixeira`.
+
+Using a dated directory keeps the original filename intact. The old 17-byte suffix could push names longer than 238 bytes past the 255-byte ext4 limit. Existing archives with suffixed filenames stay in place. No changes to the existing `.env` or cron entries are needed.
+
+If `RSYNC_DELETED_BASE_DIR` is unset or empty, the script uses `_ELIMINADOS/YYYY-MM-DD_HH-MM-SS/` inside the selected destination. The script stops before syncing if it cannot create the archive directory or if that run directory already exists.
 
 ## Usage
 
@@ -83,41 +102,25 @@ You can run the script manually or schedule it via `cron`.
 
 ### Manual Run
 
-To run the local backup:
+Run a full backup or select a single share.
 
 ```bash
 ./rsync_backup_local.sh
+./rsync_backup_local.sh disco_iu_new
 ```
 
-### Cron Example
+### Cron examples
 
-To schedule automated backups, edit your crontab:
+#### Full backup with an extra partial run
 
-```bash
-crontab -e
-```
+The midnight job covers every share. The 13:00 job updates only `disco_iu_new`. Allow enough time for the first job to finish before the second starts.
 
-#### Option A: Full Backup (Recommended)
-
-This is the **most efficient approach** for daily incremental backups. The script runs once, backing up all folders in a single operation with minimal overhead.
-
-**Advantages:**
-
-* Faster overall execution (single rsync initialization)
-* Simpler configuration and maintenance
-* Single log file per execution
-
-**Disadvantages:**
-
-* If it fails mid-execution, all folders after the failure point are skipped
-* Harder to identify which specific folder caused an issue
-
-```text
-# Full backup daily at midnight
+```cron
 0 0 * * * /home/iu/scripts/backup/rsync_backup_local.sh
+0 13 * * * /home/iu/scripts/backup/rsync_backup_local.sh disco_iu_new
 ```
 
-#### Option B: Folder-by-Folder Backup
+#### Alternative schedule by folder
 
 Run separate backup jobs for each folder. Use this approach when you need **granular control** or **isolated failure handling**.
 
@@ -210,11 +213,10 @@ Run separate backup jobs for each folder. Use this approach when you need **gran
 0 22 * * 6 /home/adb/Development/003_ImagemUrbana/scripts/backup/rsync_backup_offsite.sh
 ```
 
-## Logs & Notifications
+## Logs and notifications
 
-* **Logs**: Logs are generated for every run.
-  * Rsync logs: Defined by `RSYNC_LOG_FILE` (rotates with timestamp).
-  * Rclone logs: Defined by `RCLONE_LOG_FILE` (rotates with timestamp).
-* **Notifications**:
-  * If the backup completes successfully, a **success** message is sent to the configured Zulip stream.
-  * If the backup fails (mount missing, error code), an **error** message is sent to Zulip.
+Each local run adds a timestamp to the filename configured in `RSYNC_LOG_FILE`. Partial runs also add the selected folder name, for example `backup_rsync_2026-12-22_13-00-01_disco_iu_new.log`.
+
+The local log includes the rsync activity log and standard error. If a run ends with code 23, look earlier in the log for the affected path and the underlying error, such as `File name too long (36)`. The script returns the rsync exit code after sending notifications. A failed mount check or archive directory setup returns 1 before rsync starts.
+
+The offsite script uses `OFFSITE_LOG_FILE`. Configure Zulip in `.env` and keep `notify_zulip.sh` executable to receive notifications.

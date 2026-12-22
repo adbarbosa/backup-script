@@ -45,20 +45,16 @@ fi
 LOG_DIR=$(dirname "$RSYNC_LOG_FILE")
 mkdir -p "$LOG_DIR"
 
-LOGFILE="${RSYNC_LOG_FILE%.*}_$(date +%Y-%m-%d_%H-%M-%S)${LOG_SUFFIX}.log"
+RUN_DATE=$(date +%Y-%m-%d_%H-%M-%S) || exit 1
+LOGFILE="${RSYNC_LOG_FILE%.*}_${RUN_DATE}${LOG_SUFFIX}.log"
 
-# Configura a pasta de arquivos deletados. Se a variável nova não existir, usa padrão antigo.
-BACKUP_SUFFIX="_$(date +%Y-%m-%d_%H-%M)"
-
-if [ -n "$RSYNC_DELETED_BASE_DIR" ]; then
-    if [ -n "$SUBFOLDER" ]; then
-         BACKUP_DIR="$RSYNC_DELETED_BASE_DIR/${SUBFOLDER}"
-    else
-         # Backup completo: usa a raiz do deleted (rsync preserva a estrutura de pastas)
-         BACKUP_DIR="$RSYNC_DELETED_BASE_DIR"
-    fi
-else
-    BACKUP_DIR="$DEST/_ELIMINADOS"
+# Cada execução guarda as versões anteriores numa pasta própria.
+# O nome original fica intacto mesmo que já ocupe 255 bytes.
+BACKUP_ROOT="${RSYNC_DELETED_BASE_DIR:-$DEST/_ELIMINADOS}"
+RUN_DIR="$BACKUP_ROOT/$RUN_DATE"
+BACKUP_DIR="$RUN_DIR"
+if [ -n "$RSYNC_DELETED_BASE_DIR" ] && [ -n "$SUBFOLDER" ]; then
+    BACKUP_DIR="$RUN_DIR/$SUBFOLDER"
 fi
 
 # Converte a string do .env em array
@@ -103,9 +99,19 @@ if [ -n "$LOCAL_MOUNT_POINT" ]; then
     fi
 fi
 
-# Verifica/Cria diretório de destino e diretório de deletados
-mkdir -p "$DEST"
-mkdir -p "$BACKUP_DIR"
+# Uma colisão na pasta datada nunca deve sobrescrever versões anteriores.
+if ! {
+    mkdir -p -- "$DEST" "$BACKUP_ROOT" &&
+    mkdir -- "$RUN_DIR" &&
+    mkdir -p -- "$BACKUP_DIR"
+} 2>> "$LOGFILE"; then
+    MSG="ERRO - Não foi possível criar o destino ou a pasta de versões ($BACKUP_DIR)."
+    echo "$(date) $MSG" | tee -a "$LOGFILE" >&2
+    if [ -x "$SCRIPT_DIR/notify_zulip.sh" ]; then
+        "$SCRIPT_DIR/notify_zulip.sh" "ERROR" "Rsync Local ($JOB_INFO) $MSG"
+    fi
+    exit 1
+fi
 
 echo "--- Início Backup Local (Rsync): $(date) ---" >> "$LOGFILE"
 echo "Origem: $SOURCE" >> "$LOGFILE"
@@ -118,13 +124,14 @@ echo "Lixeira: $BACKUP_DIR" >> "$LOGFILE"
 # --delete: apaga no destino ficheiros que já não existem na origem (Sync/Espelho)
 
 /usr/bin/rsync -av --delete \
-    --backup --backup-dir="$BACKUP_DIR" --suffix="$BACKUP_SUFFIX" \
+    --backup --backup-dir="$BACKUP_DIR" \
     --exclude "_ELIMINADOS" \
     --log-file="$LOGFILE" \
-    "$SOURCE" "$DEST"
+    "$SOURCE" "$DEST" 2>> "$LOGFILE"
+RSYNC_STATUS=$?
 
 # Verifica o estado de saída do rsync
-if [ $? -eq 0 ]; then
+if [ "$RSYNC_STATUS" -eq 0 ]; then
     echo "--- Sucesso: $(date) ---" >> "$LOGFILE"
     
     END_TIME=$(date +%s)
@@ -135,7 +142,7 @@ if [ $? -eq 0 ]; then
         "$SCRIPT_DIR/notify_zulip.sh" "SUCCESS" "Rsync Local concluído com sucesso em $DURATION."
     fi
 else
-    echo "--- FALHA: $(date) - Ocorreram erros no rsync ---" >> "$LOGFILE"
+    echo "--- FALHA: $(date) - Ocorreram erros no rsync (código $RSYNC_STATUS) ---" >> "$LOGFILE"
 
     END_TIME=$(date +%s)
     ELAPSED=$(( END_TIME - START_TIME ))
@@ -145,3 +152,5 @@ else
         "$SCRIPT_DIR/notify_zulip.sh" "ERROR" "Rsync Local falhou após $DURATION. Verifique o log em $LOGFILE"
     fi
 fi
+
+exit "$RSYNC_STATUS"
